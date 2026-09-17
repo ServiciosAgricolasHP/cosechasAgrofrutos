@@ -10,7 +10,7 @@ import {
 } from '@chakra-ui/react';
 import { ChevronLeftIcon, ChevronRightIcon } from '@chakra-ui/icons';
 
-const CalendarView = ({ days }) => {
+const CalendarView = ({ days, locationLabels = {} }) => {
   const [currentDate, setCurrentDate] = useState(new Date());
 
   const getMonthDays = (date) => {
@@ -32,7 +32,9 @@ const CalendarView = ({ days }) => {
       const dayData = days.find((d) => d.date === dateStr);
       const hasWork = !!dayData;
       const summary = hasWork
-        ? `${dayData.entries.length} pesajes, ${dayData.locations.join(', ')}`
+        ? `${dayData.entries.length} pesajes, ${dayData.locations
+            .map((loc) => locationLabels[loc] || loc)
+            .join(', ')}`
         : 'Sin actividad';
       daysArray.push({
         date: dateObj,

@@ -12,7 +12,7 @@ import {
   HStack,
 } from '@chakra-ui/react';
 
-const MobileDayCards = ({ days, totals }) => {
+const MobileDayCards = ({ days, totals, locationLabels = {} }) => {
   return (
     <VStack spacing="4" align="stretch">
       {days.map((day) => (
@@ -34,7 +34,7 @@ const MobileDayCards = ({ days, totals }) => {
                     {total.productName} ({total.unitName})
                   </Text>
                   <Text fontWeight="bold">
-                    {amount} {total.unitType === 'kg' ? 'kg' : ''}
+                    {amount} {total.unitName}
                   </Text>
                 </Flex>
               );
@@ -43,7 +43,7 @@ const MobileDayCards = ({ days, totals }) => {
               <HStack mt={2} spacing={1} wrap="wrap">
                 {day.locations.map((loc) => (
                   <Badge key={loc} variant="outline" size="sm">
-                    {loc}
+                    {locationLabels[loc] || loc}
                   </Badge>
                 ))}
               </HStack>

@@ -41,15 +41,17 @@ import GroupLeaderView from "./components/GroupLeaderView"; // 👈 nueva import
 
 const MotionBox = motion.create(Box);
 
-const getProductColor = (productType) => {
-  const colors = { export: "green", iqf: "orange" };
-  return colors[productType] || "blue";
-};
+// Los colores van por el CÓDIGO del catálogo, no por el nombre: las etiquetas
+// son editables desde la app admin y el catálogo puede crecer, así que
+// cualquier slug ("export", "iqf") quedaría desactualizado en silencio.
+const PRODUCT_COLORS = ["green", "orange", "pink", "cyan", "yellow"];
+const UNIT_COLORS = ["teal", "cyan", "yellow", "blue", "purple"];
 
-const getUnitColor = (unitType) => {
-  const colors = { kg: "teal", bandejas: "cyan", capacho: "yellow" };
-  return colors[unitType] || "gray";
-};
+const getProductColor = (productCode) =>
+  PRODUCT_COLORS[Number(productCode) % PRODUCT_COLORS.length] || "blue";
+
+const getUnitColor = (unitCode) =>
+  UNIT_COLORS[Number(unitCode) % UNIT_COLORS.length] || "gray";
 
 function App() {
   const [rut, setRut] = useState("");
@@ -135,10 +137,11 @@ function App() {
     return Array.from(totalsMap.values()).map(t => ({
       ...t,
       amount: Number(t.amount.toFixed(2))
-    })).sort((a, b) => {
-      if (a.productType !== b.productType) return a.productType.localeCompare(b.productType);
-      return a.unitType.localeCompare(b.unitType);
-    });
+    })).sort((a, b) =>
+      a.productCode !== b.productCode
+        ? a.productCode - b.productCode
+        : a.unitCode - b.unitCode
+    );
   };
 
   const filteredTotals = computeFilteredTotals();
@@ -218,7 +221,7 @@ function App() {
                     </Text>
                     {data.locations.map((loc) => (
                       <Badge key={loc} colorScheme="blue" variant="outline">
-                        {loc}
+                        {data.locationLabels?.[loc] || loc}
                       </Badge>
                     ))}
                   </HStack>
@@ -247,15 +250,15 @@ function App() {
                     <Box
                       p="4"
                       borderRadius="lg"
-                      bg={`${getProductColor(total.productType)}.50`}
+                      bg={`${getProductColor(total.productCode)}.50`}
                       minW="150px"
                     >
                       <Stat>
-                        <StatLabel color={`${getProductColor(total.productType)}.700`}>
+                        <StatLabel color={`${getProductColor(total.productCode)}.700`}>
                           {total.productName} - {total.unitName}
                         </StatLabel>
                         <StatNumber fontSize="xl">
-                          {total.amount} {total.unitType === "kg" ? "kg" : ""}
+                          {total.amount} {total.unitName}
                         </StatNumber>
                         <StatHelpText>{total.count} pesajes</StatHelpText>
                       </Stat>
@@ -290,7 +293,7 @@ function App() {
                   <option value="todos">Todos los lugares</option>
                   {data.locations.map((loc) => (
                     <option key={loc} value={loc}>
-                      {loc}
+                      {data.locationLabels?.[loc] || loc}
                     </option>
                   ))}
                 </Select>
@@ -329,11 +332,15 @@ function App() {
             {data && (
               <>
                 {viewMode === "calendar" ? (
-                  <CalendarView days={filteredDays} />
+                  <CalendarView days={filteredDays} locationLabels={data.locationLabels} />
                 ) : (
                   <>
                     {isMobile ? (
-                      <MobileDayCards days={filteredDays} totals={filteredTotals} />
+                      <MobileDayCards
+                        days={filteredDays}
+                        totals={filteredTotals}
+                        locationLabels={data.locationLabels}
+                      />
                     ) : (
                       <Box ref={tableRef}>
                         <Table variant="simple" size="sm">
@@ -369,15 +376,12 @@ function App() {
                                         {amount > 0 ? (
                                           <Badge
                                             colorScheme={getProductColor(
-                                              total.productType
+                                              total.productCode
                                             )}
                                             fontSize="sm"
                                             p="1"
                                           >
-                                            {amount}{" "}
-                                            {amount > 0 && total.unitType !== "kg"
-                                              ? total.unitName
-                                              : ""}
+                                            {amount}
                                           </Badge>
                                         ) : (
                                           "-"
@@ -390,7 +394,7 @@ function App() {
                                     <HStack spacing={1}>
                                       {day.locations.map((loc) => (
                                         <Badge key={loc} size="sm" variant="outline">
-                                          {loc}
+                                          {data.locationLabels?.[loc] || loc}
                                         </Badge>
                                       ))}
                                     </HStack>
@@ -437,20 +441,20 @@ function App() {
                                               >
                                                 <Badge
                                                   colorScheme={getProductColor(
-                                                    entry.quality.product.toLowerCase()
+                                                    entry.quality.productCode
                                                   )}
                                                 >
                                                   {entry.quality.product}
                                                 </Badge>
                                                 <Badge
                                                   colorScheme={getUnitColor(
-                                                    entry.quality.unit.toLowerCase()
+                                                    entry.quality.unitCode
                                                   )}
                                                 >
                                                   {entry.quality.unit}
                                                 </Badge>
                                                 <Badge variant="outline">
-                                                  {entry.locationCode}
+                                                  {entry.locationLabel}
                                                 </Badge>
                                               </Flex>
                                               <Text
@@ -466,18 +470,18 @@ function App() {
                                                   fontWeight="normal"
                                                 >
                                                   {" "}
-                                                  {entry.quality.unit === "Kilos"
-                                                    ? "kg"
-                                                    : ""}
+                                                  {entry.quality.unit}
                                                 </Text>
                                               </Text>
-                                              <Text
-                                                fontSize="xs"
-                                                color="gray.500"
-                                                textAlign="center"
-                                              >
-                                                Supervisor: {entry.supervisor}
-                                              </Text>
+                                              {entry.supervisor && (
+                                                <Text
+                                                  fontSize="xs"
+                                                  color="gray.500"
+                                                  textAlign="center"
+                                                >
+                                                  Supervisor: {entry.supervisor}
+                                                </Text>
+                                              )}
                                               {entry.paid && (
                                                 <Badge
                                                   colorScheme="purple"

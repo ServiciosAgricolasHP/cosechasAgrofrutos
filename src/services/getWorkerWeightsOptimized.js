@@ -2,12 +2,28 @@ import {
   collection,
   query,
   where,
+  limit,
   getDocs,
   getDoc,
   doc,
-  collectionGroup,
 } from "firebase/firestore";
 import { db } from "../../firebase";
+import { loadHarvestMeta } from "./harvestCatalogs";
+import {
+  comboKey,
+  qualityLabel,
+  containerLabel,
+  mapCodes,
+} from "../utils/harvestCombos";
+
+// Los pesajes viven en `harvestWeights`: una colección plana, un documento por
+// pesaje, con `rut` + `dateKey` como campos. Antes eran `weightIn/{fecha}/entry/*`
+// (el día era un nivel del árbol y había que leerlo del path del documento).
+//
+// Ojo con los dos ejes, que cambiaron de nombre Y de orden respecto del modelo
+// viejo: ahí era `quality: [envase, producto]`; acá `weightProcess` es la
+// calidad/producto y `weightType` el envase. Invertirlos hace que los kilos de
+// Exportación salgan etiquetados como Bandejas sin que nada falle.
 
 function normalizeRut(rut) {
   let clean = rut.replace(/\./g, "").replace(/\s/g, "").toUpperCase();
@@ -15,57 +31,6 @@ function normalizeRut(rut) {
     clean = clean.slice(0, -1) + "-" + clean.slice(-1);
   }
   return clean;
-}
-
-function extractLocationCode(idQr) {
-  if (!idQr) return "N/A";
-  return idQr.substring(0, 2).toUpperCase();
-}
-
-function getQualityInfo(qualityArray) {
-  if (!qualityArray || qualityArray.length < 2) {
-    return {
-      productType: "export",
-      productName: "Exportación",
-      unitType: "kg",
-      unitName: "Kilos",
-      productCode: 0,
-      unitCode: 0,
-      key: "export_kg",
-    };
-  }
-
-  const [unitCode, productCode] = qualityArray;
-
-  const productMap = {
-    0: { type: "export", name: "Exportación" },
-    1: { type: "iqf", name: "IQF" },
-  };
-
-  const unitMap = {
-    0: { type: "kg", name: "Kilos" },
-    1: { type: "bandejas", name: "Bandejas" },
-    2: { type: "capacho", name: "Capacho" },
-  };
-
-  const product = productMap[productCode] || {
-    type: "unknown",
-    name: "Desconocido",
-  };
-  const unit = unitMap[unitCode] || {
-    type: "unknown",
-    name: "Unidad desconocida",
-  };
-
-  return {
-    productType: product.type,
-    productName: product.name,
-    unitType: unit.type,
-    unitName: unit.name,
-    productCode,
-    unitCode,
-    key: `${product.type}_${unit.type}`,
-  };
 }
 
 function detectSearchType(input) {
@@ -81,194 +46,166 @@ function detectSearchType(input) {
   }
 }
 
-async function getRutFromQr(qrCode) {
-  const workersRef = collection(db, "worker");
-  const q = query(workersRef, where("idQr", "array-contains", qrCode));
-  const querySnapshot = await getDocs(q);
-  if (querySnapshot.empty) {
-    throw new Error(`No se encontró trabajador con código QR: ${qrCode}`);
-  }
-  const workerDoc = querySnapshot.docs[0];
-  const workerData = workerDoc.data();
-  return {
-    rut: workerDoc.id,
-    name: workerData.name,
-    idQr: workerData.idQr,
-  };
+const emptyResult = (message) => ({
+  error: true,
+  message,
+  worker: null,
+  totals: [],
+  locations: [],
+  locationLabels: {},
+  firstDate: null,
+  lastDate: null,
+  days: [],
+});
+
+async function findWorkerByQr(qrCode) {
+  const q = query(collection(db, "worker"), where("idQr", "array-contains", qrCode));
+  const snap = await getDocs(q);
+  if (snap.empty) return null;
+  const d = snap.docs[0];
+  return { id: d.id, ...d.data() };
+}
+
+// El docId del trabajador es el rut con el que se creó y se trata como un id
+// estable; el campo `rut` es el legal actual y puede divergir (típico al pasar
+// de una cédula provisoria -B/-H a un rut definitivo). Por eso se busca por las
+// dos vías: primero el docId, después el campo.
+async function findWorkerByRut(rut) {
+  const byId = await getDoc(doc(db, "worker", rut));
+  if (byId.exists()) return { id: byId.id, ...byId.data() };
+  const snap = await getDocs(
+    query(collection(db, "worker"), where("rut", "==", rut), limit(1)),
+  );
+  if (snap.empty) return null;
+  const d = snap.docs[0];
+  return { id: d.id, ...d.data() };
 }
 
 export async function getWorkerWeightsOptimized(searchInput, dateRange = {}) {
   const { startDate, endDate } = dateRange;
   const searchType = detectSearchType(searchInput);
-  let rut = null;
-  let workerInfo = null;
 
+  let workerDoc = null;
   if (searchType.type === "qr") {
-    try {
-      workerInfo = await getRutFromQr(searchType.value);
-      rut = workerInfo.rut;
-    } catch (error) {
-      return {
-        error: true,
-        message: error.message,
-        worker: null,
-        totals: [],
-        locations: [],
-        firstDate: null,
-        lastDate: null,
-        days: [],
-      };
+    workerDoc = await findWorkerByQr(searchType.value);
+    if (!workerDoc) {
+      return emptyResult(`No se encontró trabajador con código QR: ${searchType.value}`);
     }
   } else {
-    rut = normalizeRut(searchType.value);
-  }
-
-  let worker = null;
-  if (workerInfo) {
-    worker = {
-      rut: workerInfo.rut,
-      name: workerInfo.name || "Unknown",
-      idQr: workerInfo.idQr || [],
-    };
-  } else {
-    const workerDoc = doc(db, "worker", rut);
-    const workerSnapshot = await getDoc(workerDoc);
-    if (workerSnapshot.exists()) {
-      const workerData = workerSnapshot.data();
-      worker = {
-        rut,
-        name: workerData.name || "Unknown",
-        idQr: workerData.idQr || [],
-      };
-    } else {
-      return {
-        error: true,
-        message: `No se encontró trabajador con RUT: ${rut}`,
-        worker: null,
-        totals: [],
-        locations: [],
-        firstDate: null,
-        lastDate: null,
-        days: [],
-      };
+    const rut = normalizeRut(searchType.value);
+    workerDoc = await findWorkerByRut(rut);
+    if (!workerDoc) {
+      return emptyResult(`No se encontró trabajador con RUT: ${rut}`);
     }
   }
 
-  let q = query(collectionGroup(db, "entry"), where("rut", "==", rut));
+  const worker = {
+    rut: workerDoc.rut || workerDoc.id,
+    workerId: workerDoc.id,
+    name: workerDoc.name || "Unknown",
+    idQr: workerDoc.idQr || [],
+  };
 
-  const entriesSnapshot = await getDocs(q);
+  const meta = await loadHarvestMeta();
+
+  // Los pesajes se guardan contra el rut que escaneó la app. Ese valor puede ser
+  // el docId o el rut actual si el trabajador cambió de cédula, así que se
+  // buscan los dos de una con `in` en vez de hacer dos consultas.
+  const candidateRuts = [...new Set([workerDoc.id, workerDoc.rut].filter(Boolean))];
+  const filters = [
+    candidateRuts.length > 1
+      ? where("rut", "in", candidateRuts)
+      : where("rut", "==", candidateRuts[0]),
+  ];
+  // El rango es opcional: la pantalla filtra en el cliente para poder mostrar el
+  // "rango disponible" completo. Si algún día se filtra del lado del servidor,
+  // esto ya funciona (pide índice compuesto rut + dateKey).
+  if (startDate) filters.push(where("dateKey", ">=", startDate));
+  if (endDate) filters.push(where("dateKey", "<=", endDate));
+
+  const weightsSnap = await getDocs(query(collection(db, "harvestWeights"), ...filters));
 
   const totalsMap = new Map();
   const daysMap = new Map();
   const locationCodes = new Set();
+  const locationLabels = {};
   const allCombinations = new Set();
 
-  entriesSnapshot.forEach((docSnap) => {
-    const entry = docSnap.data();
-    const parentPath = docSnap.ref.parent.parent;
-    const date = parentPath?.id;
+  weightsSnap.forEach((docSnap) => {
+    const w = docSnap.data();
+    const date = w.dateKey;
     if (!date) return;
-    if (startDate && date < startDate) return;
-    if (endDate && date > endDate) return;
 
-    const qualityInfo = getQualityInfo(entry.quality);
-    const amount = Number(entry.amount) || 0;
-    const locationCode = extractLocationCode(entry.idQr);
+    const prefixId = w.prefix || "N/A";
+    const prefix = meta.prefixes.get(prefixId) || null;
+    const { x, y } = mapCodes(prefix, w);
+    const key = comboKey(x, y);
+    const productName = qualityLabel(meta, x);
+    const unitName = containerLabel(meta, y);
+    const amount = Number(w.amount) || 0;
 
-    if (locationCode !== "N/A") {
-      locationCodes.add(locationCode);
+    locationCodes.add(prefixId);
+    locationLabels[prefixId] = prefix?.label || prefixId;
+    allCombinations.add(key);
+
+    if (!totalsMap.has(key)) {
+      totalsMap.set(key, { key, productCode: x, unitCode: y, productName, unitName, amount: 0, count: 0 });
     }
-    allCombinations.add(qualityInfo.key);
-
-    if (!totalsMap.has(qualityInfo.key)) {
-      totalsMap.set(qualityInfo.key, {
-        key: qualityInfo.key,
-        productType: qualityInfo.productType,
-        productName: qualityInfo.productName,
-        unitType: qualityInfo.unitType,
-        unitName: qualityInfo.unitName,
-        amount: 0,
-        count: 0,
-      });
-    }
-    const totalEntry = totalsMap.get(qualityInfo.key);
+    const totalEntry = totalsMap.get(key);
     totalEntry.amount += amount;
     totalEntry.count++;
 
     if (!daysMap.has(date)) {
-      daysMap.set(date, {
-        date,
-        totals: new Map(),
-        entries: [],
-        locations: new Set(),
-      });
+      daysMap.set(date, { date, totals: new Map(), entries: [], locations: new Set() });
     }
     const day = daysMap.get(date);
-    if (!day.totals.has(qualityInfo.key)) {
-      day.totals.set(qualityInfo.key, {
-        key: qualityInfo.key,
-        productType: qualityInfo.productType,
-        productName: qualityInfo.productName,
-        unitType: qualityInfo.unitType,
-        unitName: qualityInfo.unitName,
-        amount: 0,
-        count: 0,
-      });
+    if (!day.totals.has(key)) {
+      day.totals.set(key, { key, productCode: x, unitCode: y, productName, unitName, amount: 0, count: 0 });
     }
-    const dayTotal = day.totals.get(qualityInfo.key);
+    const dayTotal = day.totals.get(key);
     dayTotal.amount += amount;
     dayTotal.count++;
 
     day.entries.push({
       amount,
-      supervisor: entry.supervisor || "",
-      dailyCount: entry.dailyCount || 0,
-      idQr: entry.idQr,
-      locationCode,
-      paid: entry.paid || false,
+      locationCode: prefixId,
+      locationLabel: prefix?.label || prefixId,
+      // `supervisor` / `paid` no son parte del modelo documentado de
+      // harvestWeights; se pasan si el scan los escribe y la UI los omite si no.
+      supervisor: w.supervisor || "",
+      paid: w.paid || false,
       quality: {
-        product: qualityInfo.productName,
-        unit: qualityInfo.unitName,
-        productCode: qualityInfo.productCode,
-        unitCode: qualityInfo.unitCode,
-        raw: entry.quality,
+        product: productName,
+        unit: unitName,
+        productCode: x,
+        unitCode: y,
       },
     });
-    day.locations.add(locationCode);
+    day.locations.add(prefixId);
   });
 
-  const totals = Array.from(totalsMap.values()).map((t) => ({
-    ...t,
-    amount: Number(t.amount.toFixed(2)),
-  }));
-  totals.sort((a, b) => {
-    if (a.productType !== b.productType)
-      return a.productType.localeCompare(b.productType);
-    return a.unitType.localeCompare(b.unitType);
-  });
+  const byCombo = (a, b) =>
+    a.productCode !== b.productCode ? a.productCode - b.productCode : a.unitCode - b.unitCode;
 
-  const days = Array.from(daysMap.values()).map((day) => ({
-    date: day.date,
-    totals: Array.from(day.totals.values())
-      .map((t) => ({
-        ...t,
-        amount: Number(t.amount.toFixed(2)),
-      }))
-      .sort((a, b) => {
-        if (a.productType !== b.productType)
-          return a.productType.localeCompare(b.productType);
-        return a.unitType.localeCompare(b.unitType);
-      }),
-    entries: day.entries,
-    locations: Array.from(day.locations),
-  }));
-  days.sort((a, b) => a.date.localeCompare(b.date));
+  const round = (t) => ({ ...t, amount: Number(t.amount.toFixed(2)) });
+
+  const totals = Array.from(totalsMap.values()).map(round).sort(byCombo);
+
+  const days = Array.from(daysMap.values())
+    .map((day) => ({
+      date: day.date,
+      totals: Array.from(day.totals.values()).map(round).sort(byCombo),
+      entries: day.entries,
+      locations: Array.from(day.locations),
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date));
 
   return {
     error: false,
     worker,
     totals,
     locations: Array.from(locationCodes),
+    locationLabels,
     allCombinations: Array.from(allCombinations),
     firstDate: days[0]?.date || null,
     lastDate: days[days.length - 1]?.date || null,
