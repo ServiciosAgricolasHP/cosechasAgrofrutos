@@ -1,11 +1,10 @@
-// Traducción de un pesaje crudo de `harvestWeights` a (calidad, envase) con sus
-// etiquetas. Sin dependencias de Firebase a propósito: es lógica pura y se puede
-// ejercitar con node sin levantar la app.
+// Traducción de un pesaje de `harvestWeights` a (calidad, envase) con sus
+// etiquetas. Es lógica pura y se puede ejercitar con node sin levantar la app.
 
 // Los catálogos preservan la convención numérica de la app de scan, así que el
 // mapeo por defecto es identidad. Estos valores son el espejo de
-// CATALOG_DEFAULTS en adminAgrofrutos/src/services/catalogsService.js y solo se
-// usan si no se pudo leer `catalogs` desde Firestore.
+// CATALOG_DEFAULTS en TeRRaAdmin/src/services/catalogsService.js y solo se usan
+// si la consulta no trae catálogos.
 export const CATALOG_DEFAULTS = {
   qualities: [
     { value: 0, label: "Exportación" },

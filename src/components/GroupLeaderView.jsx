@@ -28,12 +28,14 @@ import {
   Stack,
 } from "@chakra-ui/react";
 import { SearchIcon, ArrowUpIcon, ArrowDownIcon, DownloadIcon } from "@chakra-ui/icons";
-import { collection, query, where, getDocs } from "firebase/firestore";
-import { db } from "../../firebase";
+import { harvestLookup } from "../services/harvestLookup";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
 
+// Los líderes habilitados y el grupo de cada uno, desde la consulta pública
+// `harvestLookup`: el nombre de cada persona, su RUT parcial y si está hoy con
+// el líder o estuvo antes.
 const GroupLeaderView = () => {
   const [leaders, setLeaders] = useState([]);
   const [selectedLeader, setSelectedLeader] = useState("");
@@ -50,19 +52,11 @@ const GroupLeaderView = () => {
     const fetchLeaders = async () => {
       try {
         setLoadingLeaders(true);
-        const q = query(
-          collection(db, "groupLeader"),
-          where("habilitado", "==", true)
-        );
-        const snapshot = await getDocs(q);
-        const leadersList = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }));
-        setLeaders(leadersList);
+        const found = await harvestLookup({ leaders: 1 });
+        setLeaders(found?.leaders || []);
       } catch (err) {
         console.error("Error al cargar líderes:", err);
-        setError("No se pudieron cargar los líderes de grupo.");
+        setError(`No se pudieron cargar los líderes de grupo. ${err.message}`);
       } finally {
         setLoadingLeaders(false);
       }
@@ -78,35 +72,27 @@ const GroupLeaderView = () => {
       }
       try {
         setLoadingWorkers(true);
-        const q = query(
-          collection(db, "worker"),
-          where("groupLeader", "array-contains", selectedLeader)
+        setError(null);
+        const found = await harvestLookup({ leader: selectedLeader });
+        if (!found) {
+          setWorkersRaw([]);
+          setError("Este líder ya no está habilitado.");
+          return;
+        }
+        setWorkersRaw(
+          found.workers.map((w) => ({
+            rut: w.rut,
+            name: w.name || "Sin nombre",
+            status: w.status,
+          }))
         );
-        const snapshot = await getDocs(q);
-        const workersList = snapshot.docs.map((doc) => {
-          const data = doc.data();
-          const groupLeaderArray = data.groupLeader || [];
-          let status = "none";
-          if (groupLeaderArray[0] === selectedLeader) {
-            status = "active";
-          } else if (groupLeaderArray.includes(selectedLeader)) {
-            status = "past";
-          }
-          return {
-            rut: doc.id,
-            name: data.name || "Sin nombre",
-            groupLeader: groupLeaderArray,
-            status,
-          };
-        });
-        setWorkersRaw(workersList);
         setSearchTerm("");
         setSortBy("nombre");
         setSortOrder("asc");
         setStatusFilter("all");
       } catch (err) {
         console.error("Error al cargar trabajadores:", err);
-        setError("Error al cargar los trabajadores de este líder.");
+        setError(`Error al cargar los trabajadores de este líder. ${err.message}`);
       } finally {
         setLoadingWorkers(false);
       }
@@ -236,9 +222,9 @@ const GroupLeaderView = () => {
         mb={6}
         isDisabled={loadingLeaders}
       >
-        {leaders.map((leader) => (
-          <option key={leader.id} value={leader.id}>
-            {leader.id} ✅
+        {leaders.map((name) => (
+          <option key={name} value={name}>
+            {name} ✅
           </option>
         ))}
       </Select>
@@ -363,8 +349,9 @@ const GroupLeaderView = () => {
                     </Tr>
                   </Thead>
                   <Tbody>
-                    {sortedWorkers.map((worker) => (
-                      <Tr key={worker.rut}>
+                    {/* El RUT parcial puede repetirse: la clave lleva la posición. */}
+                    {sortedWorkers.map((worker, index) => (
+                      <Tr key={`${worker.rut}-${index}`}>
                         <Td>{worker.rut}</Td>
                         <Td>{worker.name}</Td>
                         <Td>

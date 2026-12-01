@@ -83,6 +83,9 @@ function App() {
         return;
       }
       setData(result);
+      if (result.truncated) {
+        alert("Hay demasiados pesajes para mostrarlos todos: elige un rango de fechas más corto y busca de nuevo.");
+      }
       if (result?.firstDate) {
         setMinAvailableDate(result.firstDate);
         setStartDate(result.firstDate);
@@ -473,15 +476,6 @@ function App() {
                                                   {entry.quality.unit}
                                                 </Text>
                                               </Text>
-                                              {entry.supervisor && (
-                                                <Text
-                                                  fontSize="xs"
-                                                  color="gray.500"
-                                                  textAlign="center"
-                                                >
-                                                  Supervisor: {entry.supervisor}
-                                                </Text>
-                                              )}
                                               {entry.paid && (
                                                 <Badge
                                                   colorScheme="purple"

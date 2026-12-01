@@ -1,29 +1,19 @@
+import { harvestLookup } from "./harvestLookup";
 import {
-  collection,
-  query,
-  where,
-  limit,
-  getDocs,
-  getDoc,
-  doc,
-} from "firebase/firestore";
-import { db } from "../../firebase";
-import { loadHarvestMeta } from "./harvestCatalogs";
-import {
+  CATALOG_DEFAULTS,
   comboKey,
   qualityLabel,
   containerLabel,
   mapCodes,
 } from "../utils/harvestCombos";
 
-// Los pesajes viven en `harvestWeights`: una colección plana, un documento por
-// pesaje, con `rut` + `dateKey` como campos. Antes eran `weightIn/{fecha}/entry/*`
-// (el día era un nivel del árbol y había que leerlo del path del documento).
+// Los pesajes de una persona, agrupados por día y por combinación de calidad y
+// envase. Los trae la consulta pública `harvestLookup` (`./harvestLookup.js`),
+// con la faena y los catálogos para nombrarlos.
 //
-// Ojo con los dos ejes, que cambiaron de nombre Y de orden respecto del modelo
-// viejo: ahí era `quality: [envase, producto]`; acá `weightProcess` es la
-// calidad/producto y `weightType` el envase. Invertirlos hace que los kilos de
-// Exportación salgan etiquetados como Bandejas sin que nada falle.
+// `weightProcess` es la calidad/producto y `weightType` el envase: invertirlos
+// hace que los kilos de Exportación salgan etiquetados como Bandejas sin que
+// nada falle.
 
 function normalizeRut(rut) {
   let clean = rut.replace(/\./g, "").replace(/\s/g, "").toUpperCase();
@@ -36,7 +26,7 @@ function normalizeRut(rut) {
 function detectSearchType(input) {
   const cleanInput = input.replace(/[.\s]/g, "").toUpperCase();
   const rutPattern = /^\d{7,8}-[0-9K]$/i;
-  const qrPattern = /^[A-Z]{2}-\d+$/i;
+  const qrPattern = /^[A-Z]{1,5}-\d{1,10}$/i;
   if (rutPattern.test(cleanInput)) {
     return { type: "rut", value: cleanInput };
   } else if (qrPattern.test(cleanInput)) {
@@ -58,72 +48,41 @@ const emptyResult = (message) => ({
   days: [],
 });
 
-async function findWorkerByQr(qrCode) {
-  const q = query(collection(db, "worker"), where("idQr", "array-contains", qrCode));
-  const snap = await getDocs(q);
-  if (snap.empty) return null;
-  const d = snap.docs[0];
-  return { id: d.id, ...d.data() };
-}
-
-// El docId del trabajador es el rut con el que se creó y se trata como un id
-// estable; el campo `rut` es el legal actual y puede divergir (típico al pasar
-// de una cédula provisoria -B/-H a un rut definitivo). Por eso se busca por las
-// dos vías: primero el docId, después el campo.
-async function findWorkerByRut(rut) {
-  const byId = await getDoc(doc(db, "worker", rut));
-  if (byId.exists()) return { id: byId.id, ...byId.data() };
-  const snap = await getDocs(
-    query(collection(db, "worker"), where("rut", "==", rut), limit(1)),
-  );
-  if (snap.empty) return null;
-  const d = snap.docs[0];
-  return { id: d.id, ...d.data() };
-}
-
 export async function getWorkerWeightsOptimized(searchInput, dateRange = {}) {
   const { startDate, endDate } = dateRange;
   const searchType = detectSearchType(searchInput);
+  const value = searchType.type === "qr" ? searchType.value : normalizeRut(searchType.value);
 
-  let workerDoc = null;
-  if (searchType.type === "qr") {
-    workerDoc = await findWorkerByQr(searchType.value);
-    if (!workerDoc) {
-      return emptyResult(`No se encontró trabajador con código QR: ${searchType.value}`);
-    }
-  } else {
-    const rut = normalizeRut(searchType.value);
-    workerDoc = await findWorkerByRut(rut);
-    if (!workerDoc) {
-      return emptyResult(`No se encontró trabajador con RUT: ${rut}`);
-    }
+  // La función busca la ficha por su id o por su RUT legal, que difieren al
+  // pasar de una cédula provisoria (-B/-H) al RUT definitivo, y trae los
+  // pesajes de los dos. El rango es opcional: sin él vienen todos, y la
+  // pantalla filtra en el cliente para mostrar el "rango disponible" completo.
+  const found = await harvestLookup({
+    [searchType.type]: value,
+    from: startDate,
+    to: endDate,
+  });
+  if (!found) {
+    return emptyResult(
+      searchType.type === "qr"
+        ? `No se encontró trabajador con código QR: ${value}`
+        : `No se encontró trabajador con RUT: ${value}`,
+    );
   }
 
   const worker = {
-    rut: workerDoc.rut || workerDoc.id,
-    workerId: workerDoc.id,
-    name: workerDoc.name || "Unknown",
-    idQr: workerDoc.idQr || [],
+    rut: found.worker.rut,
+    name: found.worker.name || "Sin nombre",
+    idQr: found.worker.idQr || [],
   };
 
-  const meta = await loadHarvestMeta();
-
-  // Los pesajes se guardan contra el rut que escaneó la app. Ese valor puede ser
-  // el docId o el rut actual si el trabajador cambió de cédula, así que se
-  // buscan los dos de una con `in` en vez de hacer dos consultas.
-  const candidateRuts = [...new Set([workerDoc.id, workerDoc.rut].filter(Boolean))];
-  const filters = [
-    candidateRuts.length > 1
-      ? where("rut", "in", candidateRuts)
-      : where("rut", "==", candidateRuts[0]),
-  ];
-  // El rango es opcional: la pantalla filtra en el cliente para poder mostrar el
-  // "rango disponible" completo. Si algún día se filtra del lado del servidor,
-  // esto ya funciona (pide índice compuesto rut + dateKey).
-  if (startDate) filters.push(where("dateKey", ">=", startDate));
-  if (endDate) filters.push(where("dateKey", "<=", endDate));
-
-  const weightsSnap = await getDocs(query(collection(db, "harvestWeights"), ...filters));
+  // Sin catálogos en la base quedan las etiquetas históricas, en vez de
+  // "Calidad 0 / Envase 1".
+  const meta = {
+    qualities: found.catalogs?.qualities?.length ? found.catalogs.qualities : CATALOG_DEFAULTS.qualities,
+    containers: found.catalogs?.containers?.length ? found.catalogs.containers : CATALOG_DEFAULTS.containers,
+    prefixes: new Map(Object.entries(found.prefixes || {})),
+  };
 
   const totalsMap = new Map();
   const daysMap = new Map();
@@ -131,8 +90,7 @@ export async function getWorkerWeightsOptimized(searchInput, dateRange = {}) {
   const locationLabels = {};
   const allCombinations = new Set();
 
-  weightsSnap.forEach((docSnap) => {
-    const w = docSnap.data();
+  found.weights.forEach((w) => {
     const date = w.dateKey;
     if (!date) return;
 
@@ -170,9 +128,6 @@ export async function getWorkerWeightsOptimized(searchInput, dateRange = {}) {
       amount,
       locationCode: prefixId,
       locationLabel: prefix?.label || prefixId,
-      // `supervisor` / `paid` no son parte del modelo documentado de
-      // harvestWeights; se pasan si el scan los escribe y la UI los omite si no.
-      supervisor: w.supervisor || "",
       paid: w.paid || false,
       quality: {
         product: productName,
@@ -211,5 +166,8 @@ export async function getWorkerWeightsOptimized(searchInput, dateRange = {}) {
     lastDate: days[days.length - 1]?.date || null,
     days,
     searchType: searchType.type,
+    // La función corta en un máximo de pesajes por consulta; con un rango más
+    // corto vienen todos.
+    truncated: !!found.truncated,
   };
 }
